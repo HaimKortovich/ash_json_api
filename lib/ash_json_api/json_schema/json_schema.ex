@@ -451,15 +451,41 @@ defmodule AshJsonApi.JsonSchema do
     |> array_bounds(attr.constraints)
   end
 
-  defp resource_write_attribute_type(%{type: type} = attr, action_type) do
-    if embedded?(type) do
-      embedded_type_input(attr, action_type)
-    else
-      if :erlang.function_exported(type, :json_write_schema, 1) do
-        type.json_write_schema(attr.constraints)
+  defp resource_write_attribute_type(%{type: Ash.Type.Union} = attr, action_type),
+    do: union_schema(attr, &resource_write_attribute_type(&1, action_type))
+
+  defp resource_write_attribute_type(%{type: Ash.Type.Struct} = attr, action_type) do
+    struct_schema(attr, fn field, config ->
+      schema = resource_write_attribute_type(field, action_type)
+
+      # A default permits omission, but only allow_nil? permits explicit null.
+      if config[:allow_nil?] == false do
+        schema
       else
-        resource_attribute_type(attr)
+        %{"anyOf" => [schema, %{"type" => "null"}]}
       end
+    end)
+  end
+
+  defp resource_write_attribute_type(%{type: type} = attr, action_type) do
+    cond do
+      embedded?(type) ->
+        embedded_type_input(attr, action_type)
+
+      Code.ensure_loaded?(type) and function_exported?(type, :json_write_schema, 1) ->
+        type.json_write_schema(attr.constraints)
+
+      Ash.Type.NewType.new_type?(type) and not function_exported?(type, :json_schema, 1) ->
+        subtype = Ash.Type.NewType.subtype_of(type)
+        constraints = new_type_constraints(type, attr.constraints)
+
+        resource_write_attribute_type(
+          %{attr | type: subtype, constraints: constraints},
+          action_type
+        )
+
+      true ->
+        resource_attribute_type(attr)
     end
   end
 
@@ -670,7 +696,23 @@ defmodule AshJsonApi.JsonSchema do
     |> array_bounds(attr.constraints)
   end
 
-  defp resource_attribute_type(%{type: Ash.Type.Union, constraints: constraints} = attr) do
+  defp resource_attribute_type(%{type: Ash.Type.Union} = attr),
+    do: union_schema(attr, &resource_attribute_type/1)
+
+  defp resource_attribute_type(%{type: Ash.Type.Struct} = attr),
+    do: struct_schema(attr, fn field, _config -> resource_attribute_type(field) end)
+
+  defp resource_attribute_type(%{type: type} = attr) do
+    case AshJsonApi.JsonSchema.Primitive.schema(type, attr.constraints) do
+      {:ok, schema} ->
+        legacy_primitive_schema(type, schema)
+
+      :error ->
+        resource_attribute_type_non_primitive(attr)
+    end
+  end
+
+  defp union_schema(%{constraints: constraints} = attr, variant_schema) do
     types = constraints[:types] || []
 
     tag_field =
@@ -686,7 +728,7 @@ defmodule AshJsonApi.JsonSchema do
             constraints: config[:constraints] || []
         }
 
-        schema = resource_attribute_type(fake_attr)
+        schema = variant_schema.(fake_attr)
 
         case {tag_field, config[:tag_value]} do
           {tag, value} when not is_nil(tag) and not is_nil(value) ->
@@ -716,16 +758,17 @@ defmodule AshJsonApi.JsonSchema do
     end
   end
 
-  defp resource_attribute_type(%{type: Ash.Type.Struct, constraints: constraints} = attr) do
+  defp struct_schema(%{constraints: constraints}, field_schema) do
     case constraints[:fields] do
       fields when is_list(fields) and fields != [] ->
         properties =
           Map.new(fields, fn {name, field_constraints} ->
-            {to_string(name),
-             resource_attribute_type(%{
-               type: Ash.Type.get_type(field_constraints[:type]),
-               constraints: field_constraints[:constraints] || []
-             })}
+            field = %{
+              type: Ash.Type.get_type(field_constraints[:type]),
+              constraints: field_constraints[:constraints] || []
+            }
+
+            {to_string(name), field_schema.(field, field_constraints)}
           end)
 
         required =
@@ -757,16 +800,6 @@ defmodule AshJsonApi.JsonSchema do
       |> Enum.any?(&(&1.name == name and not is_nil(&1.default)))
   rescue
     _ -> false
-  end
-
-  defp resource_attribute_type(%{type: type} = attr) do
-    case AshJsonApi.JsonSchema.Primitive.schema(type, attr.constraints) do
-      {:ok, schema} ->
-        legacy_primitive_schema(type, schema)
-
-      :error ->
-        resource_attribute_type_non_primitive(attr)
-    end
   end
 
   defp resource_attribute_type_non_primitive(%{type: type} = attr) do
