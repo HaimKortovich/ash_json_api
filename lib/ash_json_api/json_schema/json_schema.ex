@@ -475,17 +475,8 @@ defmodule AshJsonApi.JsonSchema do
       Code.ensure_loaded?(type) and function_exported?(type, :json_write_schema, 1) ->
         type.json_write_schema(attr.constraints)
 
-      Ash.Type.NewType.new_type?(type) and not function_exported?(type, :json_schema, 1) ->
-        subtype = Ash.Type.NewType.subtype_of(type)
-        constraints = new_type_constraints(type, attr.constraints)
-
-        resource_write_attribute_type(
-          %{attr | type: subtype, constraints: constraints},
-          action_type
-        )
-
       true ->
-        resource_attribute_type(attr)
+        scalar_schema(attr, action_type)
     end
   end
 
@@ -702,13 +693,15 @@ defmodule AshJsonApi.JsonSchema do
   defp resource_attribute_type(%{type: Ash.Type.Struct} = attr),
     do: struct_schema(attr, fn field, _config -> resource_attribute_type(field) end)
 
-  defp resource_attribute_type(%{type: type} = attr) do
+  defp resource_attribute_type(attr), do: scalar_schema(attr, nil)
+
+  defp scalar_schema(%{type: type} = attr, action_type) do
     case AshJsonApi.JsonSchema.Primitive.schema(type, attr.constraints) do
       {:ok, schema} ->
         legacy_primitive_schema(type, schema)
 
       :error ->
-        resource_attribute_type_non_primitive(attr)
+        resource_attribute_type_non_primitive(attr, action_type)
     end
   end
 
@@ -802,7 +795,7 @@ defmodule AshJsonApi.JsonSchema do
     _ -> false
   end
 
-  defp resource_attribute_type_non_primitive(%{type: type} = attr) do
+  defp resource_attribute_type_non_primitive(%{type: type} = attr, action_type) do
     constraints = attr.constraints
 
     cond do
@@ -819,9 +812,20 @@ defmodule AshJsonApi.JsonSchema do
 
       Ash.Type.NewType.new_type?(type) ->
         new_constraints = new_type_constraints(type, constraints)
-        new_type = Ash.Type.NewType.subtype_of(type)
 
-        resource_attribute_type(Map.merge(attr, %{type: new_type, constraints: new_constraints}))
+        if action_type do
+          # Unwrap one layer at a time: a parent may define its own write schema.
+          resource_write_attribute_type(
+            %{attr | type: type.subtype_of(), constraints: new_constraints},
+            action_type
+          )
+        else
+          resource_attribute_type(%{
+            attr
+            | type: Ash.Type.NewType.subtype_of(type),
+              constraints: new_constraints
+          })
+        end
 
       Spark.implements_behaviour?(type, Ash.Type.Enum) ->
         %{"type" => "string", "enum" => Enum.map(type.values(), &to_string/1)}
